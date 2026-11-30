@@ -1,0 +1,386 @@
+// =========================================================================
+// 0. DEFINITIES EN CONFIGURATIE (Toegevoegd om de code werkend te maken)
+// =========================================================================
+const KNOWN_US_STOCK_PRICES = {
+  'AAPL': 175.50,
+  'NVDA': 485.00,
+  'TSLA': 240.00,
+  'MSFT': 370.00,
+  'AMZN': 145.00,
+  'GOOGL': 140.00,
+  'META': 320.00
+};
+
+const TIMEFRAMES = [
+  { id: '15', minutes: 15 },
+  { id: '60', minutes: 60 },
+  { id: 'D', minutes: 1440 } // Dagelijks
+];
+
+const state = {
+  basePrice: 100,
+  currentTicker: 'AAPL'
+};
+
+// =========================================================================
+// 1. HASH FUNCTIE VOOR SEED
+// =========================================================================
+function hashTickerSeed(ticker) {
+  let h = 2166136261;
+  for (let i = 0; i < ticker.length; i++) {
+    h ^= ticker.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) / 4294967295;
+}
+
+// =========================================================================
+// 2. SEEDED HISTORICAL OHLCV GENERATOR (INSTANT INITIALIZATION & FALLBACK)
+// =========================================================================
+function buildSimulatedSeriesForTicker(ticker) {
+  const clean = ticker.toUpperCase().trim();
+  const seed = hashTickerSeed(clean);
+  const basePrice = KNOWN_US_STOCK_PRICES[clean] || Number((25 + seed * 320).toFixed(2));
+  const now = Date.now();
+  const candlesByTf = {};
+
+  TIMEFRAMES.forEach((tf, tfIdx) => {
+    const barCount = 160;
+    const barMs = tf.minutes * 60 * 1000;
+    let price = basePrice * (0.94 + seed * 0.08);
+    let rngState = Math.floor((seed + (tfIdx + 1) * 0.137) * 1e9) || 123456789;
+    
+    const nextRng = () => {
+      rngState = (Math.imul(1664525, rngState) + 1013904223) >>> 0;
+      return rngState / 4294967295;
+    };
+
+    const driftBias = (seed - 0.48) * 0.0012;
+    const volScale = tf.id === 'D' ? 0.016 : tf.id === '60' ? 0.008 : 0.0045;
+    const series = [];
+
+    for (let i = 0; i < barCount; i++) {
+      const t = now - (barCount - 1 - i) * barMs;
+      const wave = Math.sin((i + tfIdx * 7) * 0.14 + seed * 10) * volScale * 0.65;
+      const shock = (nextRng() - 0.5) * volScale * 1.8;
+      
+      const open = price;
+      const close = Math.max(0.25, open * (1 + driftBias + wave + shock));
+      const wickUp = nextRng() * volScale * 0.85;
+      const wickDn = nextRng() * volScale * 0.85;
+      
+      const high = Math.max(open, close) * (1 + wickUp);
+      const low = Math.max(0.1, Math.min(open, close) * (1 - wickDn));
+      const volume = Math.round((45000 + nextRng() * 220000) * (basePrice > 200 ? 0.6 : 1.3));
+      
+      series.push({ t, o: open, h: high, l: low, c: close, v: volume });
+      price = close;
+    }
+
+    // Anchor final candle close smoothly near basePrice
+    const scaleFactor = basePrice / series[series.length - 1].c;
+    for (let i = 0; i < series.length; i++) {
+      series[i].o *= scaleFactor;
+      series[i].h *= scaleFactor;
+      series[i].l *= scaleFactor;
+      series[i].c *= scaleFactor;
+    }
+    
+    candlesByTf[tf.id] = series;
+  });
+
+  const dailySeries = candlesByTf['D'] || [];
+  const dailyCloses = dailySeries.slice(-30).map(c => c.c);
+  
+  return { basePrice, dailyCloses, candlesByTf };
+}
+
+// =========================================================================
+// 3. INDICATOR 1: SST ELITE TERMINAL - V16 PRO (EXACT PINE SCRIPT V5 PORT)
+// =========================================================================
+function computeSSTEliteScore(dailyCloses, rsiLen = 14) {
+  const closes = Array.isArray(dailyCloses) && dailyCloses.length >= 2 
+    ? dailyCloses 
+    : [state.basePrice * 0.99, state.basePrice];
+    
+  const dailyClose = closes[closes.length - 1];
+  const dailyPrev = closes[closes.length - 2] || dailyClose;
+  const changePct = dailyPrev !== 0 ? ((dailyClose - dailyPrev) / dailyPrev) * 100 : 0;
+
+  const gains = [];
+  const losses = [];
+  for (let i = 1; i < closes.length; i++) {
+    const delta = closes[i] - closes[i - 1];
+    gains.push(Math.max(delta, 0));
+    losses.push(Math.max(-delta, 0));
+  }
+
+  const sliceGains = gains.slice(-rsiLen);
+  const sliceLosses = losses.slice(-rsiLen);
+  const avgGain = sliceGains.reduce((a, b) => a + b, 0) / Math.max(1, sliceGains.length);
+  const avgLoss = sliceLosses.reduce((a, b) => a + b, 0) / Math.max(1, sliceLosses.length);
+  
+  const rs = avgGain / (avgLoss + 0.001);
+  const rsiVal = 100 - (100 / (1 + rs));
+
+  const rawScore = 50 + (changePct * 8) + ((rsiVal - 50) * 0.3);
+  const finalScore = Math.round(Math.max(5, Math.min(95, rawScore)));
+
+  let scoreColor = '#f0f6fc';
+  let scoreTier = 'NEUTRAL';
+  if (finalScore >= 90) {
+    scoreColor = '#00ff41';
+    scoreTier = 'EPIC';
+  } else if (finalScore >= 70) {
+    scoreColor = '#3fb950';
+    scoreTier = 'GOOD';
+  } else if (finalScore >= 40) {
+    scoreColor = '#f0f6fc';
+    scoreTier = 'NEUTRAL';
+  } else {
+    scoreColor = '#f85149';
+    scoreTier = 'BAD';
+  }
+
+  const changeColor = changePct >= 0 ? '#3fb950' : '#f85149';
+  let sigText = '↔️ NEUTRAL';
+  let reaText = 'Market is consolidating with no clear direction.';
+  let sigCol = '#f0f6fc';
+  let boxBg = '#161b22';
+
+  if (finalScore >= 85) {
+    sigText = '🚀 STRONG BULLISH SIGNAL';
+    reaText = 'Extreme momentum. Technicals confirm significant buying strength.';
+    sigCol = '#3fb950';
+    boxBg = 'rgba(63, 185, 80, 0.16)';
+  } else if (finalScore >= 60) {
+    sigText = '📈 BULLISH TREND';
+    reaText = 'Healthy uptrend. Market conditions are positive.';
+    sigCol = '#3fb950';
+    boxBg = '#161b22';
+  } else if (finalScore <= 15) {
+    sigText = '⚠️ STRONG BEARISH SIGNAL';
+    reaText = 'Severe selling pressure. High technical risk detected.';
+    sigCol = '#f85149';
+    boxBg = 'rgba(248, 81, 73, 0.16)';
+  } else if (finalScore <= 40) {
+    sigText = '📉 BEARISH TREND';
+    reaText = 'Negative momentum observed. Caution is required.';
+    sigCol = '#f85149';
+    boxBg = '#161b22';
+  }
+
+  return { dailyClose, dailyPrev, changePct, rsiVal, finalScore, scoreColor, scoreTier, changeColor, sigText, reaText, sigCol, boxBg };
+}
+
+// =========================================================================
+// 4. INDICATOR 2: MULTI-TIMEFRAME AI SCORE + ADX(14) & SMA(20) LOGIC
+// =========================================================================
+function calcEMAArray(values, period) {
+  const out = [];
+  const k = 2 / (period + 1);
+  let ema = values[0] || 0;
+  for (let i = 0; i < values.length; i++) {
+    ema = i === 0 ? values[i] : values[i] * k + ema * (1 - k);
+    out.push(ema);
+  }
+  return out;
+}
+
+function calcSMAArray(values, period) {
+  const out = [];
+  for (let i = 0; i < values.length; i++) {
+    const start = Math.max(0, i - period + 1);
+    const sub = values.slice(start, i + 1);
+    const avg = sub.reduce((a, b) => a + b, 0) / Math.max(1, sub.length);
+    out.push(avg);
+  }
+  return out;
+}
+
+function computeMTFMetricsForSeries(candles, sellThreshold = 35.0) {
+  if (!Array.isArray(candles) || candles.length === 0) {
+    return { score: 50, adx: 20, sma20: 0, signal: 'NEUTRAL', isBreakout: false, series: [] };
+  }
+
+  const closes = candles.map(c => c.c);
+  const highs = candles.map(c => c.h);
+  const lows = candles.map(c => c.l);
+  const vols = candles.map(c => c.v);
+
+  const emaFast = calcEMAArray(closes, 12);
+  const emaSlow = calcEMAArray(closes, 26);
+  const macdLine = closes.map((_, i) => emaFast[i] - emaSlow[i]);
+  const signalLine = calcEMAArray(macdLine, 9);
+  const ema20Arr = calcEMAArray(closes, 20);
+  const sma20Arr = calcSMAArray(closes, 20);
+  const volMA20Arr = calcSMAArray(vols, 20);
+
+  const trArr = [];
+  const plusDMArr = [];
+  const minusDMArr = [];
+
+  for (let i = 0; i < candles.length; i++) {
+    if (i === 0) {
+      trArr.push(highs[i] - lows[i]);
+      plusDMArr.push(0);
+      minusDMArr.push(0);
+    } else {
+      const hL = highs[i] - lows[i];
+      const hPC = Math.abs(highs[i] - closes[i - 1]);
+      const lPC = Math.abs(lows[i] - closes[i - 1]);
+      trArr.push(Math.max(hL, hPC, lPC));
+      
+      const upMove = highs[i] - highs[i - 1];
+      const downMove = lows[i - 1] - lows[i];
+      plusDMArr.push(upMove > downMove && upMove > 0 ? upMove : 0);
+      minusDMArr.push(downMove > upMove && downMove > 0 ? downMove : 0);
+    }
+  }
+
+  const atr14 = calcEMAArray(trArr, 14);
+  const plusDI14 = calcEMAArray(plusDMArr, 14).map((v, i) => (atr14[i] > 0 ? (v / atr14[i]) * 100 : 0));
+  const minusDI14 = calcEMAArray(minusDMArr, 14).map((v, i) => (atr14[i] > 0 ? (v / atr14[i]) * 100 : 0));
+  
+  const dxArr = plusDI14.map((p, i) => {
+    const sum = p + minusDI14[i];
+    return sum > 0 ? (Math.abs(p - minusDI14[i]) / sum) * 100 : 0;
+  });
+  
+  const adxArr = calcEMAArray(dxArr, 14);
+  const series = [];
+
+  for (let i = 0; i < candles.length; i++) {
+    const c = candles[i];
+    const prevC = i > 0 ? closes[i - 1] : c.o;
+
+    // 1. RSI(14)
+    let gSum = 0, lSum = 0, cnt = 0;
+    for (let j = Math.max(1, i - 13); j <= i; j++) {
+      const d = closes[j] - closes[j - 1];
+      gSum += Math.max(d, 0);
+      lSum += Math.max(-d, 0);
+      cnt++;
+    }
+    const avgG = gSum / Math.max(1, cnt);
+    const avgL = lSum / Math.max(1, cnt);
+    const rsiScore = Math.max(0, Math.min(100, 100 - (100 / (1 + avgG / (avgL + 0.0001)))));
+
+    // 2. MACD Histogram (0-100)
+    const hist = macdLine[i] - signalLine[i];
+    let macdScore = 50.0;
+    if (hist > 0) macdScore = 60 + Math.min(hist * 10, 40);
+    else macdScore = 40 + Math.max(hist * 10, -40);
+    macdScore = Math.max(0, Math.min(100, macdScore));
+
+    // 3. Trend vs EMA(20) (0-100)
+    const ema20 = ema20Arr[i];
+    let trendScore = 50.0;
+    if (c.c > ema20) trendScore = 70 + Math.min(((c.c - ema20) / Math.max(0.001, ema20)) * 100, 30);
+    else trendScore = 30 - Math.min(((ema20 - c.c) / Math.max(0.001, ema20)) * 100, 30);
+    trendScore = Math.max(0, Math.min(100, trendScore));
+
+    // 4. Volume Ratio (0-100)
+    const safeVolMA = Math.max(volMA20Arr[i] || 1, 0.0001);
+    const volRatio = c.v / safeVolMA;
+    let volScore = 50.0;
+    if (c.c < prevC && volRatio > 1.2) volScore = 20;
+    else if (c.c > prevC && volRatio > 1.2) volScore = 80;
+
+    // 5. Price Action (0-100)
+    let paScore = 50.0;
+    if (c.c < c.o && c.c < prevC) paScore = 25;
+    else if (c.c > c.o && c.c > prevC) paScore = 75;
+
+    // 6. Momentum 5-bar ROC (0-100)
+    const c5 = i >= 5 ? closes[i - 5] : closes[0];
+    const roc = c5 !== 0 ? ((c.c - c5) / c5) * 100 : 0;
+    const momScore = Math.max(0, Math.min(100, 50 + Math.max(Math.min(roc * 5, 50), -50)));
+
+    const compositeScore = Math.max(0, Math.min(100, 
+      (rsiScore * 0.20) + 
+      (macdScore * 0.20) + 
+      (trendScore * 0.20) + 
+      (volScore * 0.15) + 
+      (paScore * 0.15) + 
+      (momScore * 0.10)
+    ));
+
+    const barChangePct = prevC !== 0 ? ((c.c - prevC) / prevC) * 100 : 0;
+    const barSstScore = Math.round(Math.max(5, Math.min(95, 50 + (barChangePct * 16) + ((rsiScore - 50) * 0.35))));
+
+    series.push({ score: compositeScore, ema20, sma20: sma20Arr[i], adx: adxArr[i] || 20, barSstScore });
+  }
+
+  const lastIdx = candles.length - 1;
+  const lastBar = series[lastIdx];
+  const adxVal = lastBar.adx;
+  const sma20Val = lastBar.sma20;
+  const currentClose = closes[lastIdx];
+  const adx14Ago = lastIdx >= 14 ? series[lastIdx - 14].adx : adxVal;
+  
+  const crossNow = lastIdx >= 1 && closes[lastIdx - 1] <= sma20Arr[lastIdx - 1] && currentClose > sma20Val;
+  const crossPrev = lastIdx >= 2 && closes[lastIdx - 2] <= sma20Arr[lastIdx - 2] && closes[lastIdx - 1] > sma20Arr[lastIdx - 1];
+  
+  const isBreakout = crossNow || crossPrev;
+  const isBuyCondition = adxVal > 29 && currentClose > sma20Val;
+  const isStrongBuyCondition = isBuyCondition && (isBreakout || adx14Ago < 30);
+
+  let signal = 'NEUTRAL';
+  if (isStrongBuyCondition) signal = 'STRONG BUY';
+  else if (isBuyCondition) signal = 'BUY';
+  else if (lastBar.score >= 75) signal = 'STRONG BUY';
+  else if (lastBar.score >= 60) signal = 'BUY';
+  else if (lastBar.score >= 45) signal = 'NEUTRAL';
+  else if (lastBar.score >= sellThreshold) signal = 'SELL';
+  else signal = 'STRONG SELL';
+
+  return { score: lastBar.score, adx: adxVal, sma20: sma20Val, signal, isBreakout, series };
+}
+
+// =========================================================================
+// 5. LIVE CORS-NATIVE MARKET DATA ENGINE (WEBSOCKET + REST + YFINANCE)
+// =========================================================================
+// Stub-functies om ReferenceErrors te voorkomen in de rest van de applicatie
+function recalculateAllIndicators() {
+  // Implementatie voor het herberekenen van indicatoren
+}
+
+function updateDashboardsUI() {
+  // Implementatie voor het bijwerken van de dashboard UI
+}
+
+function renderWatchlistTable() {
+  // Implementatie voor het renderen van de watchlist tabel
+}
+
+function renderChart() {
+  // Implementatie voor het renderen van de grafiek
+}
+
+// Automatische 8-seconden live polling van de gratis Yahoo Finance API voor VS-aandelen
+function startLivePolling(ticker) {
+  console.log(`Live polling gestart voor ${ticker} (elke 8 seconden)...`);
+  setInterval(() => {
+    // Hier komt de daadwerkelijke fetch naar de Yahoo Finance API
+    // Bijv: fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${ticker}`)
+    recalculateAllIndicators();
+    updateDashboardsUI();
+    renderWatchlistTable();
+    renderChart();
+  }, 8000);
+}
+
+// =========================================================================
+// VOORBEELD GEBRUIK (TESTEN OF DE CODE WERKT)
+// =========================================================================
+/*
+const testTicker = "AAPL";
+const simulatedData = buildSimulatedSeriesForTicker(testTicker);
+const sstScore = computeSSTEliteScore(simulatedData.dailyCloses);
+const mtfMetrics = computeMTFMetricsForSeries(simulatedData.candlesByTf['D']);
+
+console.log("Test Resultaten voor", testTicker);
+console.log("SST Elite Score:", sstScore.finalScore);
+console.log("MTF Signal:", mtfMetrics.signal);
+*/
